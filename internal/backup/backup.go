@@ -43,16 +43,21 @@ func downloadFile(url, destPath string, unixSec int64) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }() // 只讀，關閉失敗不影響結果
 
 	f, err := os.Create(destPath)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		return err
+	_, copyErr := io.Copy(f, resp.Body)
+	// Close 的錯誤也要檢查：寫入可能到關閉時才失敗
+	if closeErr := f.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		// 不留下不完整的檔案，下次執行才會重新下載
+		_ = os.Remove(destPath)
+		return copyErr
 	}
 
 	return setFileTimes(destPath, unixSec)

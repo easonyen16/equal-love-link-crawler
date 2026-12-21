@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -160,4 +161,11 @@ func ParsePlatform(s string) (Platform, error) {
 	default:
 		return 0, fmt.Errorf("unknown platform %q: use \"love\", \"me\", or \"joy\"", s)
 	}
+}
+
+// IsTermsRequired 回報 err 是否為「需要同意新版條款」（failed_precondition，
+// 利用規約への同意が必要です）。同意後重新登入（LoginAcceptingTerms）就能解除。
+func IsTermsRequired(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Code == "failed_precondition"
 }

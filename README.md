@@ -45,6 +45,8 @@ Password:
   佐々木 舞香: 30 件保存 (page 2)
 ```
 
+If the official terms of use or privacy policy have been updated and your account has not accepted them yet, the API refuses to list talk rooms. The tool then asks `Accept the current terms on this account? [y/N]`: answer `y` to accept the current versions (the same as tapping "agree" in the official app) and continue, or accept them in the app and run again.
+
 ## Output Structure
 
 ```

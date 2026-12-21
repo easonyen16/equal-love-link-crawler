@@ -323,3 +323,44 @@ func TestParseMessageRejectsTruncated(t *testing.T) {
 		t.Error("截斷的資料應該要報錯")
 	}
 }
+
+func TestLoginAcceptingTermsSendsConsents(t *testing.T) {
+	f, c := newFake(t)
+	f.handlers[methodTerms] = func(pbMessage, http.Header) (int, []byte) {
+		resp := &pbWriter{}
+		for i, id := range []string{"terms-v2", "privacy-v3"} {
+			version := &pbWriter{}
+			version.String(1, id)
+			item := &pbWriter{}
+			item.Uint(1, uint64(i+2))
+			item.Message(2, version)
+			resp.Message(1, item)
+		}
+		return http.StatusOK, resp.buf
+	}
+	f.handlers[methodLogin] = func(pbMessage, http.Header) (int, []byte) {
+		return http.StatusOK, sessionResponse("a", "r")
+	}
+	if _, err := c.Login("fan@example.com", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if consents, _ := f.got[methodLogin].Msgs(5); len(consents) != 0 {
+		t.Errorf("一般登入不該帶同意: %v", consents)
+	}
+	if _, err := c.LoginAcceptingTerms("fan@example.com", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if string(f.got[methodTerms][1][0].Raw) != "\x02\x03" || f.got[methodTerms].Str(2) == "" {
+		t.Errorf("條款查詢的種類或 tenant 不對")
+	}
+	consents, err := f.got[methodLogin].Msgs(5)
+	if err != nil || len(consents) != 2 || consents[0].Str(4) != "terms-v2" || consents[1].Str(4) != "privacy-v3" {
+		t.Fatalf("同意沒帶上: %v %v", consents, err)
+	}
+}
+
+func TestIsTermsRequired(t *testing.T) {
+	if !IsTermsRequired(&APIError{Status: 400, Code: "failed_precondition"}) || IsTermsRequired(&APIError{Status: 401, Code: "unauthenticated"}) {
+		t.Error("IsTermsRequired 判斷錯誤")
+	}
+}
