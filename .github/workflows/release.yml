@@ -1,40 +1,105 @@
 name: Release
 
+# 合併到 main 自動發版：next_version.py 讀最新 v* tag 之後合併的 PR 標題
+# （Conventional Commits：破壞性變更 -> major；feat -> minor；fix / perf / refactor -> patch；
+# chore（含 chore(deps)）/ ci / docs / test -> 不發版），在 merge commit 打 tag、
+# 建四個平台的執行檔、建 GitHub Release。手動推 v* tag 也會發版。
+#
+# Release notes 是上一個 tag 之後的 PR，依標題前綴分類（.github/scripts/release_notes.py）；
+# 沒有經過 PR、直接推到 main 的 commit 也會列出。重跑會更新同一個 release。
+#
+# 打 tag 和發版在同一個 job：用 GITHUB_TOKEN 推的 tag 不會觸發其他 workflow。
+
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
 
-# A newer run for the same branch / PR cancels the one still running.
+permissions:
+  contents: write # tag + release
+  pull-requests: read # commits/{sha}/pulls
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Pick the tag
+        id: tag
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NEXT=$(python3 .github/scripts/next_version.py "$GITHUB_SHA")
+          if [ -z "$NEXT" ]; then
+            echo "不用發版（上一個 tag 之後只有 chore / ci / docs / test）。"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEXT" -m "$NEXT" "$GITHUB_SHA"
+          git push origin "$NEXT"
+          echo "tag=$NEXT" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v7
+        if: steps.tag.outputs.tag != ''
         with:
           go-version-file: go.mod
 
       - name: Build all targets
+        if: steps.tag.outputs.tag != ''
         run: |
           GOOS=windows GOARCH=amd64 go build -o backup-windows-amd64.exe ./cmd/backup
           GOOS=darwin  GOARCH=arm64 go build -o backup-darwin-arm64    ./cmd/backup
           GOOS=linux   GOARCH=amd64 go build -o backup-linux-amd64     ./cmd/backup
           GOOS=linux   GOARCH=arm64 go build -o backup-linux-arm64     ./cmd/backup
 
-      - name: Create release
-        uses: softprops/action-gh-release@v3
-        with:
-          files: |
-            backup-windows-amd64.exe
-            backup-darwin-arm64
-            backup-linux-amd64
-            backup-linux-arm64
+      - name: Generate notes
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # 上一個 tag：版號排序中緊接在這個 tag 前面的那個（補打舊版 tag 也正確）
+          PREV=$(git tag --list 'v*' --sort=v:refname | awk -v tag="$TAG" '$0 == tag { print prev; exit } { prev = $0 }')
+          echo "tag=$TAG previous=${PREV:-（無）}"
+
+          ARGS=(-f tag_name="$TAG")
+          if [ -n "$PREV" ]; then ARGS+=(-f previous_tag_name="$PREV"); fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" "${ARGS[@]}" --jq .body > generated.md
+
+          # generate-notes 只列 PR：補上 main 上沒有對應 PR 的 commit（--first-parent 排除 PR branch 內的 commit）
+          RANGE="$TAG"
+          if [ -n "$PREV" ]; then RANGE="$PREV..$TAG"; fi
+          : > direct.tsv
+          for SHA in $(git log --first-parent --no-merges --format=%H "$RANGE"); do
+            MERGED_BY_PR=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq "[.[] | select(.merge_commit_sha == \"$SHA\")] | length")
+            if [ "$MERGED_BY_PR" != "0" ]; then continue; fi
+            LOGIN=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.author.login // ""')
+            printf '%s\t%s\t%s\n' "$SHA" "$LOGIN" "$(git log -1 --format=%s "$SHA")" >> direct.tsv
+          done
+
+          python3 .github/scripts/release_notes.py direct.tsv < generated.md > notes.md
+          cat notes.md
+
+      - name: Create or update release
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          FILES=(backup-windows-amd64.exe backup-darwin-arm64 backup-linux-amd64 backup-linux-arm64)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file notes.md
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag "${FILES[@]}"
+          fi
