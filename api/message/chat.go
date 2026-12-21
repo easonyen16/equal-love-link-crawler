@@ -1,103 +1,198 @@
 package message
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
+	"strings"
 )
 
 type ChatMedia struct {
-	ID                     int    `json:"id"`
-	FileExtension          string `json:"fileExtension"`
-	ContentType            string `json:"contentType"`
-	URL                    string `json:"url"`
-	CompressedURL          string `json:"compressedUrl"`
-	ThumbnailURL           string `json:"thumbnailUrl"`
-	CompressedThumbnailURL string `json:"compressedThumbnailUrl"`
-	ThumbnailContentType   string `json:"thumbnailContentType"`
-	ThumbnailFileExtension string `json:"thumbnailFileExtension"`
-	DurationInSecs         int    `json:"durationInSecs"`
+	// ContentType 沿用舊 API 的分類："image"、"video"、"audio"。
+	ContentType   string
+	FileExtension string
+	// URL 是原檔（有簽章、會過期，要在抓到後盡快下載）。
+	URL    string
+	Width  int
+	Height int
 }
 
 type ChatMessage struct {
-	ID                   int         `json:"id"`
-	TalkRoomID           int         `json:"talkRoomId"`
-	PostedArtistID       int         `json:"postedArtistId"`
-	PostedUserID         int         `json:"postedUserId"`
-	TextContent          string      `json:"textContent"`
-	Type                 string      `json:"type"`
-	ReservationDate      int64       `json:"reservationDate"`
-	PostedDate           int64       `json:"postedDate"`
-	Status               string      `json:"status"`
-	IsRead               bool        `json:"isRead"`
-	FanLetterID          int         `json:"fanLetterId"`
-	TargetUserID         int         `json:"targetUserId"`
-	ChatMedia            []ChatMedia `json:"chatMedia"`
-	IsMine               bool        `json:"isMine"`
-	PostedUsername       string      `json:"postedUsername"`
-	PostedUserProfileURL string      `json:"postedUserProfileUrl"`
-	PostedUserIconURL    string      `json:"postedUserIconUrl"`
-	IsFavorite           bool        `json:"isFavorite"`
+	UUID           string
+	PostedArtistID int
+	TextContent    string
+	PostedDate     int64
+	ChatMedia      []ChatMedia
 }
 
 type ChatPage struct {
-	Messages       []ChatMessage
-	NextPageID     int
-	PreviousPageID int
+	Messages []ChatMessage
+	// NextCursor 空白表示沒有更舊的訊息了。
+	NextCursor string
 }
 
-type chatAPIResponse struct {
-	Result         bool          `json:"result"`
-	NextPageID     int           `json:"nextPageId"`
-	PreviousPageID int           `json:"previousPageId"`
-	Data           []ChatMessage `json:"data"`
-}
+const (
+	methodListMessages = "link.api.fan.v3.TalkService/ListMessages"
+	// 排序：1 由新到舊。
+	orderNewestFirst = 1
+)
 
-func (c *Client) GetChat(accessToken string, talkRoomID, page, pageStartID int) (*ChatPage, error) {
-	q := url.Values{}
-	q.Set("page", fmt.Sprintf("%d", page))
-	q.Set("pageSize", "100")
-	q.Set("hasMedia", "false")
-	q.Set("isFavorite", "false")
-	q.Set("isSentFanLetter", "false")
-	q.Set("dateSearchInSecs", "0")
-	q.Set("orderBy", "1")
-	if pageStartID != 0 {
-		q.Set("pageStartId", fmt.Sprintf("%d", pageStartID))
+// 媒體種類與檔案版本（variant）的代碼。
+const (
+	mediaKindImage = 1
+	mediaKindVideo = 2
+	mediaKindAudio = 3
+
+	// 4 是縮圖，不下載
+	variantOriginal = 1
+	variantDisplay  = 2
+	variantVideo    = 3
+)
+
+// GetChat 由新到舊取一頁訊息；cursor 空白是第一頁。
+//
+//	request:  1 聊天室 UUID、4 排序、5 分頁 {1 筆數、2 cursor}
+//	          （欄位 2、3 是「只看媒體」「媒體種類」的篩選，不帶）
+//	response: repeated 1 {1 訊息}、2 {1 下一頁 cursor}
+func (c *Client) GetChat(accessToken string, room TalkRoom, pageSize int, cursor string) (*ChatPage, error) {
+	page := &pbWriter{}
+	page.Uint(1, uint64(pageSize))
+	if cursor != "" {
+		page.String(2, cursor)
 	}
+	req := &pbWriter{}
+	req.String(1, room.UUID)
+	req.Uint(4, orderNewestFirst)
+	req.Message(5, page)
 
-	u := url.URL{
-		Scheme:   "https",
-		Host:     c.cfg.appDomain,
-		Path:     fmt.Sprintf("/user/v2/chat/%d", talkRoomID),
-		RawQuery: q.Encode(),
+	resp, err := c.call(methodListMessages, accessToken, req)
+	if err != nil {
+		return nil, fmt.Errorf("get chat failed: %w", err)
 	}
-
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	entries, err := resp.Msgs(1)
 	if err != nil {
 		return nil, err
 	}
-	c.setHeaders(req, c.cfg.appDomain, "Bearer "+accessToken)
-
-	resp, err := http.DefaultClient.Do(req)
+	out := &ChatPage{Messages: make([]ChatMessage, 0, len(entries))}
+	for _, e := range entries {
+		raw, err := e.Msg(1)
+		if err != nil {
+			return nil, err
+		}
+		msg, err := parseChatMessage(raw)
+		if err != nil {
+			return nil, err
+		}
+		msg.PostedArtistID = room.ArtistID
+		out.Messages = append(out.Messages, msg)
+	}
+	next, err := resp.Msg(2)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	out.NextCursor = next.Str(1)
+	return out, nil
+}
 
-	var apiResp chatAPIResponse
-	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
-		return nil, err
+// parseChatMessage 解析一則訊息：
+//
+//	1 UUID、2 聊天室 UUID、3 文字、4 repeated 媒體、5 發文時間
+//	媒體：2 種類、4 repeated 版本 {1 版本、2 {1 URL、3 寬、4 高}、3 MIME}、6 寬、7 高
+func parseChatMessage(m pbMessage) (ChatMessage, error) {
+	posted, err := m.Timestamp(5)
+	if err != nil {
+		return ChatMessage{}, err
 	}
-	if !apiResp.Result {
-		return nil, errors.New("get chat failed")
+	msg := ChatMessage{UUID: m.Str(1), TextContent: m.Str(3), PostedDate: posted}
+	medias, err := m.Msgs(4)
+	if err != nil {
+		return ChatMessage{}, err
 	}
+	for _, md := range medias {
+		media, ok, err := pickMedia(md)
+		if err != nil {
+			return ChatMessage{}, err
+		}
+		if ok {
+			msg.ChatMedia = append(msg.ChatMedia, media)
+		}
+	}
+	return msg, nil
+}
 
-	return &ChatPage{
-		Messages:       apiResp.Data,
-		NextPageID:     apiResp.NextPageID,
-		PreviousPageID: apiResp.PreviousPageID,
-	}, nil
+func pickMedia(md pbMessage) (ChatMedia, bool, error) {
+	variants, err := md.Msgs(4)
+	if err != nil {
+		return ChatMedia{}, false, err
+	}
+	byKind := map[uint64]pbMessage{}
+	for _, v := range variants {
+		if _, seen := byKind[v.Uint(1)]; !seen {
+			byKind[v.Uint(1)] = v
+		}
+	}
+	var chosen pbMessage
+	for _, k := range []uint64{variantOriginal, variantVideo, variantDisplay} {
+		if v, ok := byKind[k]; ok {
+			chosen = v
+			break
+		}
+	}
+	if chosen == nil {
+		return ChatMedia{}, false, nil
+	}
+	file, err := chosen.Msg(2)
+	if err != nil {
+		return ChatMedia{}, false, err
+	}
+	if file.Str(1) == "" {
+		return ChatMedia{}, false, nil
+	}
+	mime := chosen.Str(3)
+	return ChatMedia{
+		ContentType:   mediaContentType(md.Uint(2), mime),
+		FileExtension: extensionFor(mime),
+		URL:           file.Str(1),
+		Width:         int(md.Uint(6)),
+		Height:        int(md.Uint(7)),
+	}, true, nil
+}
+
+func mediaContentType(kind uint64, mime string) string {
+	switch kind {
+	case mediaKindImage:
+		return "image"
+	case mediaKindVideo:
+		return "video"
+	case mediaKindAudio:
+		return "audio"
+	}
+	// 沒看過的種類退回用 MIME 判斷
+	return strings.SplitN(mime, "/", 2)[0]
+}
+
+// extensionFor 換算副檔名，沿用舊 API 的寫法（圖片是 jpeg 不是 jpg，語音是 m4a）。
+func extensionFor(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0])) {
+	case "image/jpeg":
+		return "jpeg"
+	case "image/png":
+		return "png"
+	case "image/gif":
+		return "gif"
+	case "image/webp":
+		return "webp"
+	case "image/heic":
+		return "heic"
+	case "video/mp4":
+		return "mp4"
+	case "video/quicktime":
+		return "mov"
+	case "audio/mp4", "audio/x-m4a", "audio/m4a", "audio/aac":
+		return "m4a"
+	case "audio/mpeg":
+		return "mp3"
+	}
+	if _, sub, ok := strings.Cut(mime, "/"); ok && sub != "" {
+		return sub
+	}
+	return "bin"
 }

@@ -11,7 +11,8 @@ import (
 	"github.com/easonyen16/equal-love-link-crawler/api/message"
 )
 
-const pageSize = 100
+// pageSize 和 App 一樣（App 一頁 25～30 則）。
+const pageSize = 30
 
 var jstLoc *time.Location
 
@@ -97,10 +98,10 @@ func Room(client *message.Client, accessToken, downloadDir string, room message.
 	}
 
 	page := 1
-	pageStartID := 0
+	cursor := ""
 
 	for {
-		chatPage, err := client.GetChat(accessToken, room.ID, page, pageStartID)
+		chatPage, err := client.GetChat(accessToken, room, pageSize, cursor)
 		if err != nil {
 			return err
 		}
@@ -112,7 +113,7 @@ func Room(client *message.Client, accessToken, downloadDir string, room message.
 
 			alreadyExists, err := saveMessage(dir, msg)
 			if err != nil {
-				return fmt.Errorf("save message %d: %w", msg.ID, err)
+				return fmt.Errorf("save message %s: %w", msg.UUID, err)
 			}
 			if alreadyExists {
 				fmt.Printf("  [完了] 既存ファイルを検出、%s のバックアップを終了\n", room.Name)
@@ -122,12 +123,12 @@ func Room(client *message.Client, accessToken, downloadDir string, room message.
 
 		fmt.Printf("  %s: %d 件保存 (page %d)\n", room.Name, len(chatPage.Messages), page)
 
-		if len(chatPage.Messages) < pageSize || chatPage.NextPageID == 0 {
+		if len(chatPage.Messages) == 0 || chatPage.NextCursor == "" {
 			break
 		}
 
 		page++
-		pageStartID = chatPage.NextPageID
+		cursor = chatPage.NextCursor
 	}
 
 	return nil
