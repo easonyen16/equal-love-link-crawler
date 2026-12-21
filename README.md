@@ -8,7 +8,7 @@ A CLI tool to back up chat messages and media from the [=LOVE](https://equal-lov
 - Backups are organized into per-group folders (`equal-love` / `not-equal-me` / `nearly-equal-joy`)
 - Login with your account
 - List all talk rooms with subscription status
-- Back up chat messages and media (images/videos) from subscribed rooms
+- Back up chat messages and media (images, videos and voice) from subscribed rooms
 - Incremental backup — stops when it encounters already-saved content
 - Files are named and timestamped using Japan Standard Time (JST)
 
@@ -41,8 +41,8 @@ Password:
   ...
 
 佐々木 舞香 のバックアップ開始...
-  佐々木 舞香: 100 件保存 (page 1)
-  佐々木 舞香: 87 件保存 (page 2)
+  佐々木 舞香: 30 件保存 (page 1)
+  佐々木 舞香: 30 件保存 (page 2)
 ```
 
 ## Output Structure
@@ -80,3 +80,7 @@ download/
 go build -o backup ./cmd/backup
 ./backup
 ```
+
+## API
+
+Since the December 2026 update, all three apps use one API at `api.link.cosm.jp` (Connect with `application/proto`); the platforms differ only by tenant ID. The old `api.entertainment-platform-auth.cosm.jp` and `v3.api.*.link.cosm.jp` endpoints no longer work. There is no published `.proto`: the field numbers were worked out from the app's traffic and are noted in the comments in `api/message/`. `api/message/wire.go` is a minimal protobuf encoder/decoder, so the tool has no protobuf dependency.
